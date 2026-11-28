@@ -873,6 +873,10 @@ func main() {
 		// Print QR code for pairing with phone
 		pairRequested := false
 		for evt := range qrChan {
+			if evt.Event != "code" {
+				// OIT: log every non-code QR event (success, timeout, err-*) so pairing problems are visible
+				logger.Infof("QR channel event: %s (err=%v)", evt.Event, evt.Error)
+			}
 			if evt.Event == "code" {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
@@ -902,9 +906,15 @@ func main() {
 		select {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
-		case <-time.After(5 * time.Minute):
-			logger.Errorf("Timeout waiting for QR code scan")
-			return
+		case <-time.After(2 * time.Second):
+			// OIT: the QR channel closes ~160 s after start and emits no further codes.
+			// Exit right away (docker restarts the container) so a fresh QR series starts
+			// immediately instead of leaving an expired qr.txt for minutes.
+			logger.Errorf("QR channel ended without a successful pairing, restarting for a fresh QR")
+			_ = os.Remove("store/qr.txt")
+			_ = os.Remove("store/paircode.txt")
+			client.Disconnect()
+			os.Exit(1)
 		}
 	} else {
 		// Already logged in, just connect

@@ -2,7 +2,7 @@ manifestVersion: 1
 id: oit-whatsapp
 category: networking
 name: OIT WhatsApp MCP
-version: "0.1.1"
+version: "0.1.2"
 tagline: WhatsApp-Zugang (whatsmeow) als MCP-Server für Grok Bot
 description: >-
   Verknüpft die private WhatsApp-Nummer als verknüpftes Gerät (whatsmeow,
@@ -35,6 +35,8 @@ deterministicPassword: true
 icon: https://raw.githubusercontent.com/andreasolbricht/umbrel-oit-store/main/oit-whatsapp/icon.svg
 submitter: OIT
 releaseNotes: >-
+  0.1.2: Bridge startet nach Ablauf der QR-Serie (ca. 160 s) sofort neu und liefert frische QR-Codes
+  statt 5 Minuten lang einen abgelaufenen; Pairing-Ereignisse werden geloggt.
   Statusseite auf Port 34522, MCP-Gateway auf Port 34523. 40000–49999 sind für VMs reserviert.
   Erstes Paket. Bridge wird beim ersten Start aus src/bridge gebaut
   (golang 1.26-bookworm, whatsmeow v0.0.0-20261127144454-3fe87b230cba) und im
