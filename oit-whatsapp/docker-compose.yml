@@ -6,7 +6,7 @@ services:
   app_proxy:
     environment:
       APP_HOST: oit-whatsapp_status_1
-      APP_PORT: "47612"
+      APP_PORT: "34522"
 
   bridge:
     image: golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52
@@ -79,7 +79,7 @@ services:
     environment:
       WA_TOKEN: ${APP_PASSWORD:?APP_PASSWORD is required}
     ports:
-      - "47613:47613"
+      - "34523:34523"
     volumes:
       - ${APP_DATA_DIR}/data/store:/store:ro
     command:
@@ -91,7 +91,7 @@ services:
           admin off
           auto_https off
         }
-        :47613 {
+        :34523 {
           @authed header Authorization "Bearer {$$WA_TOKEN}"
           handle @authed {
             handle /health {
@@ -145,11 +145,11 @@ services:
         <style>body{font-family:sans-serif;margin:2rem;line-height:1.45;max-width:40rem}</style></head>
         <body>
           <h1>OIT WhatsApp MCP</h1>
-          <p>Diese Seite ist nur eine Statusseite. Der MCP-Server ist auf Port 47613 unter /mcp erreichbar und verlangt einen Bearer-Token (App-Passwort).</p>
-          <p>Status page only. MCP: port 47613, path /mcp, bearer token required.</p>
+          <p>Diese Seite ist nur eine Statusseite. Der MCP-Server ist auf Port 34523 unter /mcp erreichbar und verlangt einen Bearer-Token (App-Passwort).</p>
+          <p>Status page only. MCP: port 34523, path /mcp, bearer token required.</p>
         </body></html>
         EOF
-        exec httpd -f -p 47612 -h /www
+        exec httpd -f -p 34522 -h /www
 
 networks:
   wa:

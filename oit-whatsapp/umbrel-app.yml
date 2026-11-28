@@ -2,7 +2,7 @@ manifestVersion: 1
 id: oit-whatsapp
 category: networking
 name: OIT WhatsApp MCP
-version: "0.1.0"
+version: "0.1.1"
 tagline: WhatsApp-Zugang (whatsmeow) als MCP-Server für Grok Bot
 description: >-
   Verknüpft die private WhatsApp-Nummer als verknüpftes Gerät (whatsmeow,
@@ -10,7 +10,7 @@ description: >-
   Basis: lharries/whatsapp-mcp bzw. der Fork iamimmanuelraj/whatsapp-mcp
   (MIT), whatsmeow auf Stand 2026-11-27. Die Bridge-REST-API (Port 8080,
   ohne Auth) ist nicht veröffentlicht und nur im app-eigenen Docker-Netz
-  erreichbar. Von außen gibt es nur das Gateway auf Port 47613. Es verlangt
+  erreichbar. Von außen gibt es nur das Gateway auf Port 34523. Es verlangt
   bei jeder Anfrage "Authorization: Bearer <App-Passwort>" und leitet /mcp
   an den MCP-Server weiter. /qr und /paircode liefern den aktuellen
   Kopplungs-QR-Text bzw. Kopplungscode. Daten liegen unter
@@ -19,14 +19,14 @@ description: >-
 
   Links a personal WhatsApp number as a linked device (whatsmeow) and exposes
   chats as an MCP server over Streamable HTTP. The unauthenticated bridge
-  REST API (8080) is not published. Only the gateway on port 47613 is
+  REST API (8080) is not published. Only the gateway on port 34523 is
   published, and it requires a bearer token (the app password).
 developer: OIT / lharries
 website: https://github.com/lharries/whatsapp-mcp
 dependencies: []
 repo: https://github.com/iamimmanuelraj/whatsapp-mcp
 support: https://github.com/lharries/whatsapp-mcp/issues
-port: 47612
+port: 34522
 gallery: []
 path: /
 defaultUsername: ""
@@ -35,10 +35,11 @@ deterministicPassword: true
 icon: https://raw.githubusercontent.com/andreasolbricht/umbrel-oit-store/main/oit-whatsapp/icon.svg
 submitter: OIT
 releaseNotes: >-
+  Statusseite auf Port 34522, MCP-Gateway auf Port 34523. 40000–49999 sind für VMs reserviert.
   Erstes Paket. Bridge wird beim ersten Start aus src/bridge gebaut
   (golang 1.26-bookworm, whatsmeow v0.0.0-20261127144454-3fe87b230cba) und im
   Datenverzeichnis zwischengespeichert. MCP-Server: fastmcp 2.14.7,
-  Streamable HTTP. Gateway: Caddy 2 mit Bearer-Prüfung auf Port 47613.
+  Streamable HTTP. Gateway: Caddy 2 mit Bearer-Prüfung auf Port 34523.
 environment:
   - name: WA_PAIR_PHONE
     services: [bridge]
