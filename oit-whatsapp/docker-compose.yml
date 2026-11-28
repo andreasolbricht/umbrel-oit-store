@@ -1,0 +1,156 @@
+version: "3.7"
+
+services:
+  # Umbrel LAN gateway target: a static status page only. It does not proxy
+  # to the bridge or the MCP server.
+  app_proxy:
+    environment:
+      APP_HOST: oit-whatsapp_status_1
+      APP_PORT: "47612"
+
+  bridge:
+    image: golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52
+    container_name: oit-whatsapp_bridge_1
+    restart: unless-stopped
+    mem_limit: 1536m
+    working_dir: /app
+    environment:
+      WA_PAIR_PHONE: ${WA_PAIR_PHONE:-}
+      CGO_ENABLED: "1"
+      GOFLAGS: "-mod=mod"
+      GOTOOLCHAIN: "local"
+      GOPATH: /cache/go
+      GOCACHE: /cache/gobuild
+    # No ports: the bridge REST API (8080, no auth) stays on the app network.
+    volumes:
+      - ${APP_DATA_DIR}/src/bridge:/src:ro
+      - ${APP_DATA_DIR}/data/store:/app/store
+      - ${APP_DATA_DIR}/data/cache:/cache
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        H=$$(cat /src/main.go /src/go.mod /src/go.sum | sha256sum | cut -c1-16)
+        BIN=/cache/bin/bridge-$$H
+        if [ ! -x "$$BIN" ]; then
+          echo "Building bridge $$H ..."
+          rm -rf /tmp/b && mkdir -p /tmp/b /cache/bin && cp -r /src/. /tmp/b/
+          cd /tmp/b && go build -o "$$BIN.tmp" . && mv "$$BIN.tmp" "$$BIN"
+        fi
+        cd /app
+        exec "$$BIN"
+    networks:
+      - wa
+
+  mcp:
+    image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+    container_name: oit-whatsapp_mcp_1
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      WHATSAPP_API_BASE_URL: http://oit-whatsapp_bridge_1:8080/api
+      MESSAGES_DB_PATH: /app/store/messages.db
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    volumes:
+      - ${APP_DATA_DIR}/src/mcp:/src:ro
+      - ${APP_DATA_DIR}/data/store:/app/store
+      - ${APP_DATA_DIR}/data/venv:/venv
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        if [ ! -f /venv/.ok-v1 ]; then
+          python -m venv --clear /venv
+          /venv/bin/pip install -q "fastmcp==2.14.7" "mcp==1.30.0" flask requests httpx
+          touch /venv/.ok-v1
+        fi
+        cd /src
+        exec /venv/bin/python main.py mcp
+    networks:
+      - wa
+
+  gateway:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: oit-whatsapp_gateway_1
+    restart: unless-stopped
+    mem_limit: 128m
+    environment:
+      WA_TOKEN: ${APP_PASSWORD:?APP_PASSWORD is required}
+    ports:
+      - "47613:47613"
+    volumes:
+      - ${APP_DATA_DIR}/data/store:/store:ro
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/Caddyfile <<'CADDY'
+        {
+          admin off
+          auto_https off
+        }
+        :47613 {
+          @authed header Authorization "Bearer {$$WA_TOKEN}"
+          handle @authed {
+            handle /health {
+              respond "ok" 200
+            }
+            handle /qr {
+              root * /store
+              rewrite * /qr.txt
+              file_server
+            }
+            handle /paircode {
+              root * /store
+              rewrite * /paircode.txt
+              file_server
+            }
+            handle /mcp* {
+              reverse_proxy oit-whatsapp_mcp_1:8000 {
+                flush_interval -1
+              }
+            }
+            respond 404
+          }
+          respond "unauthorized" 401
+        }
+        CADDY
+        exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+    networks:
+      - wa
+
+  status:
+    image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+    container_name: oit-whatsapp_status_1
+    restart: on-failure
+    mem_limit: 64m
+    read_only: true
+    user: "65534:65534"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /www:mode=1777,size=1m
+    command:
+      - sh
+      - -c
+      - |
+        cat > /www/index.html <<'EOF'
+        <!DOCTYPE html>
+        <html lang="de">
+        <head><meta charset="utf-8"><title>OIT WhatsApp MCP</title>
+        <style>body{font-family:sans-serif;margin:2rem;line-height:1.45;max-width:40rem}</style></head>
+        <body>
+          <h1>OIT WhatsApp MCP</h1>
+          <p>Diese Seite ist nur eine Statusseite. Der MCP-Server ist auf Port 47613 unter /mcp erreichbar und verlangt einen Bearer-Token (App-Passwort).</p>
+          <p>Status page only. MCP: port 47613, path /mcp, bearer token required.</p>
+        </body></html>
+        EOF
+        exec httpd -f -p 47612 -h /www
+
+networks:
+  wa:
+    driver: bridge

@@ -1,0 +1,47 @@
+manifestVersion: 1
+id: oit-whatsapp
+category: networking
+name: OIT WhatsApp MCP
+version: "0.1.0"
+tagline: WhatsApp-Zugang (whatsmeow) als MCP-Server für Grok Bot
+description: >-
+  Verknüpft die private WhatsApp-Nummer als verknüpftes Gerät (whatsmeow,
+  wie WhatsApp Web) und stellt Chats als MCP-Server (Streamable HTTP) bereit.
+  Basis: lharries/whatsapp-mcp bzw. der Fork iamimmanuelraj/whatsapp-mcp
+  (MIT), whatsmeow auf Stand 2026-11-27. Die Bridge-REST-API (Port 8080,
+  ohne Auth) ist nicht veröffentlicht und nur im app-eigenen Docker-Netz
+  erreichbar. Von außen gibt es nur das Gateway auf Port 47613. Es verlangt
+  bei jeder Anfrage "Authorization: Bearer <App-Passwort>" und leitet /mcp
+  an den MCP-Server weiter. /qr und /paircode liefern den aktuellen
+  Kopplungs-QR-Text bzw. Kopplungscode. Daten liegen unter
+  app-data/oit-whatsapp/data. Inoffizieller Client, verstößt gegen die
+  WhatsApp-Nutzungsbedingungen. Keine Massen- oder automatischen Nachrichten.
+
+  Links a personal WhatsApp number as a linked device (whatsmeow) and exposes
+  chats as an MCP server over Streamable HTTP. The unauthenticated bridge
+  REST API (8080) is not published. Only the gateway on port 47613 is
+  published, and it requires a bearer token (the app password).
+developer: OIT / lharries
+website: https://github.com/lharries/whatsapp-mcp
+dependencies: []
+repo: https://github.com/iamimmanuelraj/whatsapp-mcp
+support: https://github.com/lharries/whatsapp-mcp/issues
+port: 47612
+gallery: []
+path: /
+defaultUsername: ""
+defaultPassword: ""
+deterministicPassword: true
+icon: https://raw.githubusercontent.com/andreasolbricht/umbrel-oit-store/main/oit-whatsapp/icon.svg
+submitter: OIT
+releaseNotes: >-
+  Erstes Paket. Bridge wird beim ersten Start aus src/bridge gebaut
+  (golang 1.26-bookworm, whatsmeow v0.0.0-20261127144454-3fe87b230cba) und im
+  Datenverzeichnis zwischengespeichert. MCP-Server: fastmcp 2.14.7,
+  Streamable HTTP. Gateway: Caddy 2 mit Bearer-Prüfung auf Port 47613.
+environment:
+  - name: WA_PAIR_PHONE
+    services: [bridge]
+    note: Optional. Telefonnummer mit Ländervorwahl, nur Ziffern (z. B. 4917...). Wenn gesetzt, fordert die Bridge statt nur QR einen 8-stelligen Kopplungscode an (/paircode). Leer lassen für QR.
+storage:
+  dataRoot: data
