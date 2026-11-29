@@ -86,6 +86,7 @@ func NewMessageStoreAt(dbPath string) (*MessageStore, error) {
 			file_enc_sha256 BLOB,
 			file_length INTEGER,
 			send_status TEXT,
+			direct_path TEXT,
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
@@ -95,10 +96,13 @@ func NewMessageStoreAt(dbPath string) (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
 
-	// Existing 0.1.x databases were created without send_status. Adding a column
-	// keeps every message and does not touch whatsapp.db.
-	if _, alterErr := db.Exec(`ALTER TABLE messages ADD COLUMN send_status TEXT`); alterErr != nil {
-		if !strings.Contains(strings.ToLower(alterErr.Error()), "duplicate column") {
+	// Additive columns only. whatsapp.db, the linked-device session, is not opened here.
+	for _, column := range []struct{ name, decl string }{
+		{"send_status", "TEXT"},
+		{"direct_path", "TEXT"},
+	} {
+		stmt := fmt.Sprintf("ALTER TABLE messages ADD COLUMN %s %s", column.name, column.decl)
+		if _, alterErr := db.Exec(stmt); alterErr != nil && !strings.Contains(strings.ToLower(alterErr.Error()), "duplicate column") {
 			db.Close()
 			return nil, fmt.Errorf("failed to migrate messages table: %v", alterErr)
 		}
@@ -127,7 +131,7 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, sendStatus string) error {
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, sendStatus, directPath string) error {
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
@@ -141,8 +145,8 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	// Keep an existing send_status and media keys when a later write does not have them.
 	_, err := store.db.Exec(`
 		INSERT INTO messages
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, send_status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, send_status, direct_path)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id, chat_jid) DO UPDATE SET
 			sender = excluded.sender,
 			content = CASE WHEN excluded.content != '' THEN excluded.content ELSE messages.content END,
@@ -155,8 +159,9 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			file_sha256 = COALESCE(excluded.file_sha256, messages.file_sha256),
 			file_enc_sha256 = COALESCE(excluded.file_enc_sha256, messages.file_enc_sha256),
 			file_length = CASE WHEN excluded.file_length != 0 THEN excluded.file_length ELSE messages.file_length END,
-			send_status = COALESCE(excluded.send_status, messages.send_status)
-	`, id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, status)
+			send_status = COALESCE(excluded.send_status, messages.send_status),
+			direct_path = CASE WHEN excluded.direct_path != '' THEN excluded.direct_path ELSE messages.direct_path END
+	`, id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, status, directPath)
 	return err
 }
 
@@ -169,7 +174,41 @@ func (store *MessageStore) StoreOutgoing(id, chatJID, sender, content, mediaType
 	if err := store.StoreChat(chatJID, "", timestamp); err != nil {
 		return err
 	}
-	return store.StoreMessage(id, chatJID, sender, content, timestamp, true, mediaType, filename, "", nil, nil, nil, 0, "sent")
+	return store.StoreMessage(id, chatJID, sender, content, timestamp, true, mediaType, filename, "", nil, nil, nil, 0, "sent", "")
+}
+
+func (store *MessageStore) UpdateDirectPath(id, chatJID, directPath string) error {
+	if id == "" || chatJID == "" || directPath == "" {
+		return nil
+	}
+	_, err := store.db.Exec(`UPDATE messages SET direct_path = ? WHERE id = ? AND chat_jid = ?`, directPath, id, chatJID)
+	return err
+}
+
+type storedMedia struct {
+	MediaType     string
+	Filename      string
+	URL           string
+	DirectPath    string
+	Sender        string
+	MediaKey      []byte
+	FileSHA256    []byte
+	FileEncSHA256 []byte
+	FileLength    uint64
+	IsFromMe      bool
+}
+
+func (store *MessageStore) LoadStoredMedia(id, chatJID string) (storedMedia, error) {
+	var stored storedMedia
+	err := store.db.QueryRow(`
+		SELECT media_type, filename, IFNULL(url, ''), IFNULL(direct_path, ''), IFNULL(sender, ''),
+		       media_key, file_sha256, file_enc_sha256, IFNULL(file_length, 0), is_from_me
+		FROM messages WHERE id = ? AND chat_jid = ?
+	`, id, chatJID).Scan(
+		&stored.MediaType, &stored.Filename, &stored.URL, &stored.DirectPath, &stored.Sender,
+		&stored.MediaKey, &stored.FileSHA256, &stored.FileEncSHA256, &stored.FileLength, &stored.IsFromMe,
+	)
+	return stored, err
 }
 
 // UpdateSendStatus moves a sent message forward (sent -> delivered -> read -> played).
@@ -478,27 +517,27 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 }
 
 // Extract media info from a message
-func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
+func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64, directPath string) {
 	if msg == nil {
-		return "", "", "", nil, nil, nil, 0
+		return "", "", "", nil, nil, nil, 0, ""
 	}
 
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
 		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
-			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
+			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength(), img.GetDirectPath()
 	}
 
 	// Check for video message
 	if vid := msg.GetVideoMessage(); vid != nil {
 		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
-			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
+			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength(), vid.GetDirectPath()
 	}
 
-	// Check for audio message
+	// Check for audio message, including push-to-talk voice notes.
 	if aud := msg.GetAudioMessage(); aud != nil {
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
-			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
+			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength(), aud.GetDirectPath()
 	}
 
 	// Check for document message
@@ -508,10 +547,10 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
 		return "document", filename,
-			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
+			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength(), doc.GetDirectPath()
 	}
 
-	return "", "", "", nil, nil, nil, 0
+	return "", "", "", nil, nil, nil, 0, ""
 }
 
 // Handle regular incoming messages with media support
@@ -533,7 +572,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	content := extractTextContent(msg.Message)
 
 	// Extract media info
-	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
+	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, directPath := extractMediaInfo(msg.Message)
 
 	// Skip if there's no content and no media
 	if content == "" && mediaType == "" {
@@ -556,6 +595,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileEncSHA256,
 		fileLength,
 		"",
+		directPath,
 	)
 
 	if err != nil {
@@ -563,24 +603,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	} else {
 		publishStoredMessage(hub, msg.Info.ID, chatJID, sender, content, mediaType, "", msg.Info.Timestamp, msg.Info.IsFromMe)
 		if mediaType == "audio" {
-			go func(id, chat string, fromMe bool) {
-				got := downloadMediaForClient(client, messageStore, id, chat)
-				if got.Err != nil || !got.OK {
-					logger.Warnf("Audio download failed for %s: %v", id, got.Err)
-					return
-				}
-				if hub != nil && got.MediaURL != "" {
-					hub.publish(map[string]any{
-						"type":       "media_ready",
-						"id":         id,
-						"chat_jid":   chat,
-						"media_url":  got.MediaURL,
-						"mime_type":  got.PlaybackMime,
-						"timestamp":  time.Now().UTC().Format(time.RFC3339),
-						"is_from_me": fromMe,
-					})
-				}
-			}(msg.Info.ID, chatJID, msg.Info.IsFromMe)
+			// Download immediately while the direct_path is still valid. A later
+			// get_voice_message retries with SendMediaRetryReceipt if this fails.
+			go saveIncomingAudio(client, messageStore, msg, hub, logger)
 		}
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
@@ -689,9 +714,7 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
 	// Query the database for the message
-	var mediaType, filename, url string
-	var mediaKey, fileSHA256, fileEncSHA256 []byte
-	var fileLength uint64
+	var mediaType, filename string
 	var err error
 
 	// First, check if we already have this file
@@ -699,7 +722,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	localPath := ""
 
 	// Get media info from the database
-	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
+	mediaType, filename, _, _, _, _, _, err = messageStore.GetMediaInfo(messageID, chatJID)
 
 	if err != nil {
 		// Try to get basic info if extended info isn't available
@@ -738,45 +761,50 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return true, mediaType, filename, absPath, nil
 	}
 
-	// If we don't have all the media info we need, we can't download
-	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
-		return false, "", "", "", fmt.Errorf("incomplete media information for download")
-	}
-
 	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
 
-	// Extract direct path from URL
-	directPath := extractDirectPathFromURL(url)
-
-	// Create a downloader that implements DownloadableMessage
-	var waMediaType whatsmeow.MediaType
-	switch mediaType {
-	case "image":
-		waMediaType = whatsmeow.MediaImage
-	case "video":
-		waMediaType = whatsmeow.MediaVideo
-	case "audio":
-		waMediaType = whatsmeow.MediaAudio
-	case "document":
-		waMediaType = whatsmeow.MediaDocument
-	default:
-		return false, "", "", "", fmt.Errorf("unsupported media type: %s", mediaType)
+	var mediaData []byte
+	if mediaType == "audio" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		mediaData, err = downloadStoredAudio(ctx, client, messageStore, messageID, chatJID)
+	} else {
+		stored, loadErr := messageStore.LoadStoredMedia(messageID, chatJID)
+		if loadErr != nil {
+			return false, "", "", "", fmt.Errorf("incomplete media information for download: %v", loadErr)
+		}
+		if mediaKeysMissing(stored.MediaKey, stored.FileSHA256, stored.FileEncSHA256) {
+			return false, "", "", "", missingMediaKeyError()
+		}
+		directPath := stored.DirectPath
+		if directPath == "" {
+			directPath = directPathFromURL(stored.URL)
+		}
+		if !strings.HasPrefix(directPath, "/") {
+			return false, "", "", "", fmt.Errorf("direct_path fehlt und die gespeicherte Medien-URL enthält keinen nutzbaren Pfad")
+		}
+		var waMediaType whatsmeow.MediaType
+		var mmsType string
+		switch mediaType {
+		case "image":
+			waMediaType = whatsmeow.MediaImage
+			mmsType = "image"
+		case "video":
+			waMediaType = whatsmeow.MediaVideo
+			mmsType = "video"
+		case "document":
+			waMediaType = whatsmeow.MediaDocument
+			mmsType = "document"
+		default:
+			return false, "", "", "", fmt.Errorf("unsupported media type: %s", mediaType)
+		}
+		mediaData, err = client.DownloadMediaWithPath(context.Background(), directPath, stored.FileEncSHA256, stored.FileSHA256, stored.MediaKey, waMediaType, mmsType, false)
+		if err != nil {
+			err = fmt.Errorf("WhatsApp-Download fehlgeschlagen: %w", err)
+		}
 	}
-
-	downloader := &MediaDownloader{
-		URL:           url,
-		DirectPath:    directPath,
-		MediaKey:      mediaKey,
-		FileLength:    fileLength,
-		FileSHA256:    fileSHA256,
-		FileEncSHA256: fileEncSHA256,
-		MediaType:     waMediaType,
-	}
-
-	// Download the media using whatsmeow client
-	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
-		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
+		return false, "", "", "", err
 	}
 
 	// Save the downloaded media to file
@@ -788,24 +816,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
-// Extract direct path from a WhatsApp media URL
-func extractDirectPathFromURL(url string) string {
-	// The direct path is typically in the URL, we need to extract it
-	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
-
-	// Find the path part after the domain
-	parts := strings.SplitN(url, ".net/", 2)
-	if len(parts) < 2 {
-		return url // Return original URL if parsing fails
-	}
-
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
+// extractDirectPathFromURL keeps the CDN query string. See directPathFromURL.
+func extractDirectPathFromURL(raw string) string {
+	return directPathFromURL(raw)
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
@@ -1017,6 +1030,9 @@ func main() {
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.MediaRetry:
+			mediaRetries.deliver(v)
 
 		case *events.Receipt:
 			status := receiptStatus(string(v.Type))
@@ -1273,12 +1289,12 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Extract media info
-				var mediaType, filename, url string
+				var mediaType, filename, url, directPath string
 				var mediaKey, fileSHA256, fileEncSHA256 []byte
 				var fileLength uint64
 
 				if msg.Message.Message != nil {
-					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength = extractMediaInfo(msg.Message.Message)
+					mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, directPath = extractMediaInfo(msg.Message.Message)
 				}
 
 				// Log the message content for debugging
@@ -1336,6 +1352,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					fileEncSHA256,
 					fileLength,
 					"",
+					directPath,
 				)
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)

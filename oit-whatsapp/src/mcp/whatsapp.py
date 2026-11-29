@@ -42,8 +42,12 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     if not row:
         return
     cols = {info[1] for info in conn.execute("PRAGMA table_info(messages)")}
-    if "send_status" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN send_status TEXT")
+    changed = False
+    for column in ("send_status", "direct_path"):
+        if column not in cols:
+            conn.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+            changed = True
+    if changed:
         conn.commit()
 
 

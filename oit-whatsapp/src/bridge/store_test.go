@@ -115,7 +115,7 @@ func TestStoreOutgoingKeepsChatNameAndStatus(t *testing.T) {
 		t.Fatalf("stored outgoing = %q fromMe=%v status=%q", content, fromMe, status)
 	}
 
-	if err := store.StoreMessage("ABC", jid, "491711", "hi there", when.Add(time.Minute), true, "", "", "", nil, nil, nil, 0, ""); err != nil {
+	if err := store.StoreMessage("ABC", jid, "491711", "hi there", when.Add(time.Minute), true, "", "", "", nil, nil, nil, 0, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.db.QueryRow(`SELECT content, IFNULL(send_status, '') FROM messages WHERE id = ?`, "ABC").Scan(&content, &status); err != nil {

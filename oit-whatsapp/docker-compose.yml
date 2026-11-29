@@ -17,31 +17,70 @@ services:
     environment:
       WA_PAIR_PHONE: ${WA_PAIR_PHONE:-}
       WA_WEBHOOK_URL: ${WA_WEBHOOK_URL:-}
+      OIT_SOURCE_COMMIT: PENDING
+      OIT_SOURCE_REPO: https://github.com/andreasolbricht/umbrel-oit-store
       CGO_ENABLED: "1"
       GOFLAGS: "-mod=mod"
       GOTOOLCHAIN: "local"
       GOPATH: /cache/go
       GOCACHE: /cache/gobuild
     # No ports: the bridge REST API (8080, no auth) stays on the app network.
-    # store/whatsapp.db is the linked-device session. This mount is unchanged
-    # across updates, so an existing pairing is kept.
+    # Sources are fetched into the cache volume from the pinned commit. The
+    # store volume (whatsapp.db session and messages.db) is not part of that.
     volumes:
-      - ${APP_DATA_DIR}/src/bridge:/src:ro
       - ${APP_DATA_DIR}/data/store:/app/store
       - ${APP_DATA_DIR}/data/cache:/cache
     command:
       - sh
       - -c
       - |
-        set -e
+        set -eu
+        REV="$$OIT_SOURCE_COMMIT"
+        REPO="$${OIT_SOURCE_REPO:-https://github.com/andreasolbricht/umbrel-oit-store}"
+        if [ -z "$$REV" ] || [ "$$REV" = "PENDING" ]; then
+          echo "OIT_SOURCE_COMMIT is not pinned"
+          exit 1
+        fi
+        if ! command -v curl >/dev/null 2>&1; then
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+        fi
         if ! command -v ffmpeg >/dev/null 2>&1; then
           apt-get update && apt-get install -y --no-install-recommends ffmpeg || echo "ffmpeg unavailable, voice notes stay ogg"
         fi
-        H=$$(find /src -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) ! -name '*_test.go' | sort | xargs cat | sha256sum | cut -c1-16)
-        BIN=/cache/bin/bridge-$$H
+        ROOT=/cache/src/$$REV
+        LOCK=/cache/src/$$REV.lock
+        mkdir -p /cache/src
+        if [ ! -f "$$ROOT/bridge/main.go" ]; then
+          if mkdir "$$LOCK" 2>/dev/null; then
+            trap 'rmdir "$$LOCK" 2>/dev/null || true' EXIT
+            rm -rf "$$ROOT" /tmp/srcget
+            mkdir -p "$$ROOT/bridge" "$$ROOT/mcp" /tmp/srcget
+            curl -fsSL "$$REPO/archive/$$REV.tar.gz" -o /tmp/srcget/src.tgz
+            tar -xzf /tmp/srcget/src.tgz -C /tmp/srcget
+            unpacked=$$(find /tmp/srcget -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            cp -a "$$unpacked/oit-whatsapp/src/bridge/." "$$ROOT/bridge/"
+            cp -a "$$unpacked/oit-whatsapp/src/mcp/." "$$ROOT/mcp/"
+            rm -rf /tmp/srcget
+            touch "$$ROOT/.complete"
+            rmdir "$$LOCK" || true
+          else
+            i=0
+            while [ ! -f "$$ROOT/.complete" ]; do
+              i=$$((i+1))
+              if [ "$$i" -gt 180 ]; then
+                echo "timed out waiting for sources $$REV"
+                exit 1
+              fi
+              sleep 1
+            done
+          fi
+        fi
+        test -f "$$ROOT/bridge/main.go"
+        BIN=/cache/bin/bridge-$$REV
         if [ ! -x "$$BIN" ]; then
-          echo "Building bridge $$H ..."
-          rm -rf /tmp/b && mkdir -p /tmp/b /cache/bin && cp -r /src/. /tmp/b/
+          echo "Building bridge $$REV ..."
+          rm -rf /tmp/b && mkdir -p /tmp/b /cache/bin
+          cp -a "$$ROOT/bridge/." /tmp/b/
           cd /tmp/b && go build -o "$$BIN.tmp" . && mv "$$BIN.tmp" "$$BIN"
         fi
         cd /app
@@ -57,22 +96,62 @@ services:
     environment:
       WHATSAPP_API_BASE_URL: http://oit-whatsapp_bridge_1:8080/api
       MESSAGES_DB_PATH: /app/store/messages.db
+      OIT_SOURCE_COMMIT: PENDING
+      OIT_SOURCE_REPO: https://github.com/andreasolbricht/umbrel-oit-store
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     volumes:
-      - ${APP_DATA_DIR}/src/mcp:/src:ro
       - ${APP_DATA_DIR}/data/store:/app/store
+      - ${APP_DATA_DIR}/data/cache:/cache
       - ${APP_DATA_DIR}/data/venv:/venv
     command:
       - sh
       - -c
       - |
-        set -e
+        set -eu
+        REV="$$OIT_SOURCE_COMMIT"
+        REPO="$${OIT_SOURCE_REPO:-https://github.com/andreasolbricht/umbrel-oit-store}"
+        if [ -z "$$REV" ] || [ "$$REV" = "PENDING" ]; then
+          echo "OIT_SOURCE_COMMIT is not pinned"
+          exit 1
+        fi
+        if ! command -v curl >/dev/null 2>&1; then
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+        fi
+        ROOT=/cache/src/$$REV
+        LOCK=/cache/src/$$REV.lock
+        mkdir -p /cache/src
+        if [ ! -f "$$ROOT/mcp/main.py" ]; then
+          if mkdir "$$LOCK" 2>/dev/null; then
+            trap 'rmdir "$$LOCK" 2>/dev/null || true' EXIT
+            rm -rf "$$ROOT" /tmp/srcget
+            mkdir -p "$$ROOT/bridge" "$$ROOT/mcp" /tmp/srcget
+            curl -fsSL "$$REPO/archive/$$REV.tar.gz" -o /tmp/srcget/src.tgz
+            tar -xzf /tmp/srcget/src.tgz -C /tmp/srcget
+            unpacked=$$(find /tmp/srcget -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            cp -a "$$unpacked/oit-whatsapp/src/bridge/." "$$ROOT/bridge/"
+            cp -a "$$unpacked/oit-whatsapp/src/mcp/." "$$ROOT/mcp/"
+            rm -rf /tmp/srcget
+            touch "$$ROOT/.complete"
+            rmdir "$$LOCK" || true
+          else
+            i=0
+            while [ ! -f "$$ROOT/.complete" ]; do
+              i=$$((i+1))
+              if [ "$$i" -gt 180 ]; then
+                echo "timed out waiting for sources $$REV"
+                exit 1
+              fi
+              sleep 1
+            done
+          fi
+        fi
+        test -f "$$ROOT/mcp/main.py"
         if [ ! -f /venv/.ok-v1 ]; then
           python -m venv --clear /venv
           /venv/bin/pip install -q "fastmcp==2.14.7" "mcp==1.30.0" flask requests httpx
           touch /venv/.ok-v1
         fi
-        cd /src
+        cd "$$ROOT/mcp"
         exec /venv/bin/python main.py mcp
     networks:
       - wa

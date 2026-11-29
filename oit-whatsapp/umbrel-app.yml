@@ -2,7 +2,7 @@ manifestVersion: 1
 id: oit-whatsapp
 category: networking
 name: OIT WhatsApp MCP
-version: "0.2.0"
+version: "0.2.1"
 tagline: WhatsApp-Zugang (whatsmeow) als MCP-Server für Grok Bot
 description: >-
   Verknüpft die private WhatsApp-Nummer als verknüpftes Gerät (whatsmeow,
@@ -38,6 +38,8 @@ deterministicPassword: true
 icon: https://raw.githubusercontent.com/andreasolbricht/umbrel-oit-store/main/oit-whatsapp/icon.svg
 submitter: OIT
 releaseNotes: >-
+  0.2.1: Store-Update lädt die Quellen aus dem gepinnten Commit in den Cache, nicht aus einem alten src-Ordner. Die WhatsApp-Session bleibt in data/store.
+  Sprachnachrichten werden beim Empfang sofort entschlüsselt gespeichert. Bei HTTP 403/404/410 fordert die Bridge einen Media-Retry an. Optional mp3, keine Transkription.
   0.2.0: list_messages und list_chats korrigiert. Eigene Nachrichten werden mit ID, Zeit und Sendestatus gespeichert.
   Eingehende Nachrichten über /events (SSE) oder optionalen Webhook. Senden nur mit einmaligem confirm_token (10 Minuten).
   Sprachnachrichten werden entschlüsselt gespeichert und sind abspielbar, ohne Transkription.
