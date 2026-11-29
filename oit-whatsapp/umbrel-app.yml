@@ -2,7 +2,7 @@ manifestVersion: 1
 id: oit-whatsapp
 category: networking
 name: OIT WhatsApp MCP
-version: "0.1.2"
+version: "0.2.0"
 tagline: WhatsApp-Zugang (whatsmeow) als MCP-Server für Grok Bot
 description: >-
   Verknüpft die private WhatsApp-Nummer als verknüpftes Gerät (whatsmeow,
@@ -12,7 +12,10 @@ description: >-
   ohne Auth) ist nicht veröffentlicht und nur im app-eigenen Docker-Netz
   erreichbar. Von außen gibt es nur das Gateway auf Port 34523. Es verlangt
   bei jeder Anfrage "Authorization: Bearer <App-Passwort>" und leitet /mcp
-  an den MCP-Server weiter. /qr und /paircode liefern den aktuellen
+  an den MCP-Server weiter. GET /events liefert eingehende Nachrichten als
+  SSE, /media die entschlüsselten Sprachnachrichten. Beides verlangt denselben
+  Bearer-Token. Senden geht nur nach prepare_send mit einmaligem
+  confirm_token. /qr und /paircode liefern den aktuellen
   Kopplungs-QR-Text bzw. Kopplungscode. Daten liegen unter
   app-data/oit-whatsapp/data. Inoffizieller Client, verstößt gegen die
   WhatsApp-Nutzungsbedingungen. Keine Massen- oder automatischen Nachrichten.
@@ -35,6 +38,10 @@ deterministicPassword: true
 icon: https://raw.githubusercontent.com/andreasolbricht/umbrel-oit-store/main/oit-whatsapp/icon.svg
 submitter: OIT
 releaseNotes: >-
+  0.2.0: list_messages und list_chats korrigiert. Eigene Nachrichten werden mit ID, Zeit und Sendestatus gespeichert.
+  Eingehende Nachrichten über /events (SSE) oder optionalen Webhook. Senden nur mit einmaligem confirm_token (10 Minuten).
+  Sprachnachrichten werden entschlüsselt gespeichert und sind abspielbar, ohne Transkription.
+  Die bestehende WhatsApp-Kopplung unter data/store bleibt erhalten.
   0.1.2: Bridge startet nach Ablauf der QR-Serie (ca. 160 s) sofort neu und liefert frische QR-Codes
   statt 5 Minuten lang einen abgelaufenen; Pairing-Ereignisse werden geloggt.
   Statusseite auf Port 34522, MCP-Gateway auf Port 34523. 40000–49999 sind für VMs reserviert.
@@ -46,5 +53,8 @@ environment:
   - name: WA_PAIR_PHONE
     services: [bridge]
     note: Optional. Telefonnummer mit Ländervorwahl, nur Ziffern (z. B. 4917...). Wenn gesetzt, fordert die Bridge statt nur QR einen 8-stelligen Kopplungscode an (/paircode). Leer lassen für QR.
+  - name: WA_WEBHOOK_URL
+    services: [bridge]
+    note: Optional. http(s)-URL, an die eingehende Nachrichten als JSON gepostet werden. Leer lassen, wenn nur /events (SSE) genutzt wird. Die URL ist nicht im Gateway veröffentlicht.
 storage:
   dataRoot: data

@@ -16,12 +16,15 @@ services:
     working_dir: /app
     environment:
       WA_PAIR_PHONE: ${WA_PAIR_PHONE:-}
+      WA_WEBHOOK_URL: ${WA_WEBHOOK_URL:-}
       CGO_ENABLED: "1"
       GOFLAGS: "-mod=mod"
       GOTOOLCHAIN: "local"
       GOPATH: /cache/go
       GOCACHE: /cache/gobuild
     # No ports: the bridge REST API (8080, no auth) stays on the app network.
+    # store/whatsapp.db is the linked-device session. This mount is unchanged
+    # across updates, so an existing pairing is kept.
     volumes:
       - ${APP_DATA_DIR}/src/bridge:/src:ro
       - ${APP_DATA_DIR}/data/store:/app/store
@@ -31,7 +34,10 @@ services:
       - -c
       - |
         set -e
-        H=$$(cat /src/main.go /src/go.mod /src/go.sum | sha256sum | cut -c1-16)
+        if ! command -v ffmpeg >/dev/null 2>&1; then
+          apt-get update && apt-get install -y --no-install-recommends ffmpeg || echo "ffmpeg unavailable, voice notes stay ogg"
+        fi
+        H=$$(find /src -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) ! -name '*_test.go' | sort | xargs cat | sha256sum | cut -c1-16)
         BIN=/cache/bin/bridge-$$H
         if [ ! -x "$$BIN" ]; then
           echo "Building bridge $$H ..."
@@ -112,6 +118,17 @@ services:
                 flush_interval -1
               }
             }
+            handle /events {
+              rewrite * /api/events
+              reverse_proxy oit-whatsapp_bridge_1:8080 {
+                flush_interval -1
+              }
+            }
+            handle /media/* {
+              uri strip_prefix /media
+              root * /store/media
+              file_server
+            }
             respond 404
           }
           respond "unauthorized" 401
@@ -145,8 +162,8 @@ services:
         <style>body{font-family:sans-serif;margin:2rem;line-height:1.45;max-width:40rem}</style></head>
         <body>
           <h1>OIT WhatsApp MCP</h1>
-          <p>Diese Seite ist nur eine Statusseite. Der MCP-Server ist auf Port 34523 unter /mcp erreichbar und verlangt einen Bearer-Token (App-Passwort).</p>
-          <p>Status page only. MCP: port 34523, path /mcp, bearer token required.</p>
+          <p>Diese Seite ist nur eine Statusseite. Der MCP-Server ist auf Port 34523 unter /mcp erreichbar und verlangt einen Bearer-Token (App-Passwort). Eingehende Nachrichten: GET /events. Sprachnachrichten: /media, ebenfalls mit Bearer-Token.</p>
+          <p>Status page only. MCP: port 34523, path /mcp, bearer token required. Incoming messages: GET /events. Voice files: /media, same bearer token.</p>
         </body></html>
         EOF
         exec httpd -f -p 34522 -h /www

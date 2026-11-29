@@ -1,11 +1,21 @@
 import os
 import tempfile
 import threading
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
 
 import requests
 from fastmcp import FastMCP
 from flask import Flask, jsonify, request
+import confirm
+from models import (
+    ChatOut,
+    MediaResult,
+    MessageContextOut,
+    MessageOut,
+    PrepareResult,
+    SendResult,
+)
 from whatsapp import (
     download_media as whatsapp_download_media,
 )
@@ -42,9 +52,22 @@ from whatsapp import (
 from whatsapp import (
     send_message as whatsapp_send_message,
 )
+from whatsapp import (
+    fetch_media as whatsapp_fetch_media,
+)
 
 # Initialize FastMCP server
 mcp = FastMCP("whatsapp")
+
+
+def _send_result(result: dict) -> SendResult:
+    return SendResult(
+        success=bool(result.get("success")),
+        message=str(result.get("message") or ""),
+        id=result.get("id"),
+        timestamp=result.get("timestamp") if isinstance(result.get("timestamp"), datetime) else None,
+        send_status=result.get("send_status"),
+    )
 
 # Initialize Flask app for API endpoints
 app = Flask(__name__)
@@ -58,7 +81,10 @@ def search_contacts(query: str) -> List[Dict[str, Any]]:
         query: Search term to match against contact names or phone numbers
     """
     contacts = whatsapp_search_contacts(query)
-    return contacts
+    return [
+        {"phone_number": item.phone_number, "name": item.name, "jid": item.jid}
+        for item in contacts
+    ]
 
 
 @mcp.tool()
@@ -73,8 +99,11 @@ def list_messages(
     include_context: bool = True,
     context_before: int = 1,
     context_after: int = 1,
-) -> List[Dict[str, Any]]:
+) -> list[MessageOut]:
     """Get WhatsApp messages matching specified criteria with optional context.
+
+    Timestamps are RFC3339. content, chat_name, media_type and send_status are
+    null when the bridge has no value. context_role is match, before, or after.
 
     Args:
         after: Optional ISO-8601 formatted string to only return messages after this date
@@ -100,7 +129,7 @@ def list_messages(
         context_before=context_before,
         context_after=context_after,
     )
-    return messages
+    return [MessageOut(**item) for item in messages]
 
 
 @mcp.tool()
@@ -110,7 +139,7 @@ def list_chats(
     page: int = 0,
     include_last_message: bool = True,
     sort_by: str = "last_active",
-) -> List[Dict[str, Any]]:
+) -> list[ChatOut]:
     """Get WhatsApp chats matching specified criteria.
 
     Args:
@@ -127,11 +156,11 @@ def list_chats(
         include_last_message=include_last_message,
         sort_by=sort_by,
     )
-    return chats
+    return [ChatOut(**item) for item in chats]
 
 
 @mcp.tool()
-def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
+def get_chat(chat_jid: str, include_last_message: bool = True) -> ChatOut:
     """Get WhatsApp chat metadata by JID.
 
     Args:
@@ -139,22 +168,26 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]
         include_last_message: Whether to include the last message (default True)
     """
     chat = whatsapp_get_chat(chat_jid, include_last_message)
-    return chat
+    if not chat:
+        return ChatOut(jid=chat_jid, is_group=chat_jid.endswith("@g.us"))
+    return ChatOut(**chat)
 
 
 @mcp.tool()
-def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
+def get_direct_chat_by_contact(sender_phone_number: str) -> ChatOut:
     """Get WhatsApp chat metadata by sender phone number.
 
     Args:
         sender_phone_number: The phone number to search for
     """
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
-    return chat
+    if not chat:
+        return ChatOut(jid=sender_phone_number, is_group=False)
+    return ChatOut(**chat)
 
 
 @mcp.tool()
-def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str, Any]]:
+def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[ChatOut]:
     """Get all WhatsApp chats involving the contact.
 
     Args:
@@ -163,7 +196,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
         page: Page number for pagination (default 0)
     """
     chats = whatsapp_get_contact_chats(jid, limit, page)
-    return chats
+    return [ChatOut(**item) for item in chats]
 
 
 @mcp.tool()
@@ -174,13 +207,13 @@ def get_last_interaction(jid: str) -> str:
         jid: The JID of the contact to search for
     """
     message = whatsapp_get_last_interaction(jid)
-    return message
+    return message or ""
 
 
 @mcp.tool()
 def get_message_context(
     message_id: str, before: int = 5, after: int = 5
-) -> Dict[str, Any]:
+) -> MessageContextOut:
     """Get context around a specific WhatsApp message.
 
     Args:
@@ -189,62 +222,92 @@ def get_message_context(
         after: Number of messages to include after the target message (default 5)
     """
     context = whatsapp_get_message_context(message_id, before, after)
-    return context
+    return MessageContextOut(
+        message=MessageOut(**context["message"]),
+        before=[MessageOut(**item) for item in context["before"]],
+        after=[MessageOut(**item) for item in context["after"]],
+    )
 
 
 @mcp.tool()
-def send_message(recipient: str, message: str) -> Dict[str, Any]:
-    """Send a WhatsApp message to a person or group. For group chats use the JID.
+def prepare_send(
+    recipient: str,
+    kind: Literal["text", "file", "audio"] = "text",
+    message: Optional[str] = None,
+    media_path: Optional[str] = None,
+) -> PrepareResult:
+    """Prepare a WhatsApp send and return a one-time confirm_token.
+
+    Nothing is sent. The token is bound to the recipient and a sha256 of the
+    exact text, or of the file bytes for kind file or audio. It expires after
+    10 minutes and can be used once by send_message, send_file, or
+    send_audio_message. A send without this token does not leave this process.
 
     Args:
-        recipient: The recipient - either a phone number with country code but no + or other symbols,
-                 or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        message: The message text to send
-
-    Returns:
-        A dictionary containing success status and a status message
+        recipient: Phone number with country code, or a WhatsApp JID
+        kind: text, file, or audio
+        message: Text body. Required when kind is text
+        media_path: Absolute path of the file. Required when kind is file or audio
     """
-    # Validate input
+    try:
+        prepared = confirm.prepare(recipient, kind, message, media_path)
+    except confirm.TokenError as exc:
+        return PrepareResult(success=False, message=exc.message)
+    expires = datetime.fromisoformat(prepared["expires_at"].replace("Z", "+00:00"))
+    return PrepareResult(
+        success=True,
+        message=prepared["message"],
+        confirm_token=prepared["confirm_token"],
+        expires_at=expires,
+        expires_in_seconds=prepared["expires_in_seconds"],
+        preview=prepared["preview"],
+    )
+
+
+@mcp.tool()
+def send_message(recipient: str, message: str, confirm_token: str) -> SendResult:
+    """Send a WhatsApp text. Requires a confirm_token from prepare_send(kind=text).
+
+    Without a valid token nothing is sent. The token must match this recipient
+    and the exact message text, and it is consumed even if the bridge later fails.
+
+    Args:
+        recipient: Phone number with country code, or a WhatsApp JID
+        message: Exact text passed to prepare_send
+        confirm_token: Single-use token from prepare_send
+    """
     if not recipient:
-        return {"success": False, "message": "Recipient must be provided"}
-
-    # Call the whatsapp_send_message function with the unified recipient parameter
-    success, status_message = whatsapp_send_message(recipient, message)
-    return {"success": success, "message": status_message}
+        return SendResult(success=False, message="Recipient must be provided")
+    return _send_result(whatsapp_send_message(recipient, message, confirm_token))
 
 
 @mcp.tool()
-def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
-    """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
+def send_file(recipient: str, media_path: str, confirm_token: str) -> SendResult:
+    """Send a file. Requires a confirm_token from prepare_send(kind=file).
+
+    Without a valid token nothing is sent.
 
     Args:
-        recipient: The recipient - either a phone number with country code but no + or other symbols,
-                 or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the media file to send (image, video, document)
-
-    Returns:
-        A dictionary containing success status and a status message
+        recipient: Phone number with country code, or a WhatsApp JID
+        media_path: Absolute path passed to prepare_send
+        confirm_token: Single-use token from prepare_send
     """
-
-    # Call the whatsapp_send_file function
-    success, status_message = whatsapp_send_file(recipient, media_path)
-    return {"success": success, "message": status_message}
+    return _send_result(whatsapp_send_file(recipient, media_path, confirm_token))
 
 
 @mcp.tool()
-def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
-    """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
+def send_audio_message(recipient: str, media_path: str, confirm_token: str) -> SendResult:
+    """Send an audio message. Requires a confirm_token from prepare_send(kind=audio).
+
+    Without a valid token nothing is sent. Non-ogg files are converted to Opus ogg
+    after the token is checked against the original file.
 
     Args:
-        recipient: The recipient - either a phone number with country code but no + or other symbols,
-                 or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
-
-    Returns:
-        A dictionary containing success status and a status message
+        recipient: Phone number with country code, or a WhatsApp JID
+        media_path: Absolute path passed to prepare_send
+        confirm_token: Single-use token from prepare_send
     """
-    success, status_message = whatsapp_audio_voice_message(recipient, media_path)
-    return {"success": success, "message": status_message}
+    return _send_result(whatsapp_audio_voice_message(recipient, media_path, confirm_token))
 
 
 @mcp.tool()
@@ -270,6 +333,36 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
         return {"success": False, "message": "Failed to download media"}
 
 
+@mcp.tool()
+def get_voice_message(message_id: str, chat_jid: str) -> MediaResult:
+    """Fetch a voice or audio message for playback. No transcription.
+
+    The bridge downloads and decrypts the file (also for older history, on
+    demand) and stores ogg/opus under the existing store directory. When ffmpeg
+    is available it also writes an m4a. audio_base64 is the playable file.
+    media_url is a path on gateway port 34523 and needs the same bearer token.
+
+    Args:
+        message_id: WhatsApp message id
+        chat_jid: Chat JID that contains the message
+    """
+    return MediaResult(**whatsapp_fetch_media(message_id, chat_jid, audio_only=True))
+
+
+@mcp.tool()
+def get_media(message_id: str, chat_jid: str) -> MediaResult:
+    """Fetch media for a message. Audio is returned for playback, not transcribed.
+
+    Same storage and bearer-protected media_url as get_voice_message. Use this
+    for voice notes and other downloaded media. History can be fetched on demand.
+
+    Args:
+        message_id: WhatsApp message id
+        chat_jid: Chat JID that contains the message
+    """
+    return MediaResult(**whatsapp_fetch_media(message_id, chat_jid, audio_only=False))
+
+
 # Flask API Endpoints
 @app.route("/api/send-file", methods=["POST"])
 def api_send_file():
@@ -280,6 +373,8 @@ def api_send_file():
 
     if not phone_number or not file_path:
         return jsonify({"error": "phone_number and file_path are required"}), 400
+    if not data.get("confirm_token"):
+        return jsonify({"status": "error", "message": "confirm_token is required. Nothing was sent."}), 400
 
     # Check if the file_path is a URL
     if file_path.startswith("http://") or file_path.startswith("https://"):
@@ -298,7 +393,8 @@ def api_send_file():
                 temp_file_path = temp_file.name
             
             # Send the temporary file
-            success, status_message = whatsapp_send_file(phone_number, temp_file_path)
+            sent = whatsapp_send_file(phone_number, temp_file_path, data.get("confirm_token"))
+            success, status_message = sent["success"], sent["message"]
             
             if success:
                 # Schedule cleanup of temp file after a delay to ensure WhatsApp service has processed it
@@ -343,7 +439,8 @@ def api_send_file():
     # Handle local file paths
     elif os.path.exists(file_path):
         try:
-            success, status_message = whatsapp_send_file(phone_number, file_path)
+            sent = whatsapp_send_file(phone_number, file_path, data.get("confirm_token"))
+            success, status_message = sent["success"], sent["message"]
             if success:
                 return jsonify({"status": "success", "message": f"Local file sent to {phone_number}"})
             else:
@@ -368,9 +465,12 @@ def api_send_message():
 
     if not recipient or not message:
         return jsonify({"error": "recipient and message are required"}), 400
+    if not data.get("confirm_token"):
+        return jsonify({"status": "error", "message": "confirm_token is required. Nothing was sent."}), 400
 
     try:
-        success, status_message = whatsapp_send_message(recipient, message)
+        sent = whatsapp_send_message(recipient, message, data.get("confirm_token"))
+        success, status_message = sent["success"], sent["message"]
         if success:
             return jsonify({"status": "success", "message": f"Message sent to {recipient}"})
         else:
@@ -388,6 +488,8 @@ def api_send_audio():
 
     if not recipient or not media_path:
         return jsonify({"error": "recipient and media_path are required"}), 400
+    if not data.get("confirm_token"):
+        return jsonify({"status": "error", "message": "confirm_token is required. Nothing was sent."}), 400
 
     # Check if the media_path is a URL
     if media_path.startswith("http://") or media_path.startswith("https://"):
@@ -404,7 +506,8 @@ def api_send_audio():
                 temp_file_path = temp_file.name
             
             # Send the temporary audio file
-            success, status_message = whatsapp_audio_voice_message(recipient, temp_file_path)
+            sent = whatsapp_audio_voice_message(recipient, temp_file_path, data.get("confirm_token"))
+            success, status_message = sent["success"], sent["message"]
             
             # Clean up the temporary file
             os.remove(temp_file_path)
@@ -421,7 +524,8 @@ def api_send_audio():
     # Handle local file paths
     elif os.path.exists(media_path):
         try:
-            success, status_message = whatsapp_audio_voice_message(recipient, media_path)
+            sent = whatsapp_audio_voice_message(recipient, media_path, data.get("confirm_token"))
+            success, status_message = sent["success"], sent["message"]
             if success:
                 return jsonify({"status": "success", "message": f"Local audio file sent to {recipient}"})
             else:

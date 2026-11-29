@@ -47,20 +47,23 @@ type MessageStore struct {
 	db *sql.DB
 }
 
-// Initialize message store
+// Initialize message store. The WhatsApp device session lives in store/whatsapp.db
+// and is not opened or migrated here.
 func NewMessageStore() (*MessageStore, error) {
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	return NewMessageStoreAt("store/messages.db")
+}
+
+func NewMessageStoreAt(dbPath string) (*MessageStore, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", "file:"+dbPath+"?_foreign_keys=on")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
 
-	// Create tables if they don't exist
+	// Create tables if they don't exist. send_status is nullable so older rows stay valid.
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS chats (
 			jid TEXT PRIMARY KEY,
@@ -82,6 +85,7 @@ func NewMessageStore() (*MessageStore, error) {
 			file_sha256 BLOB,
 			file_enc_sha256 BLOB,
 			file_length INTEGER,
+			send_status TEXT,
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
@@ -90,6 +94,16 @@ func NewMessageStore() (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
+
+	// Existing 0.1.x databases were created without send_status. Adding a column
+	// keeps every message and does not touch whatsapp.db.
+	if _, alterErr := db.Exec(`ALTER TABLE messages ADD COLUMN send_status TEXT`); alterErr != nil {
+		if !strings.Contains(strings.ToLower(alterErr.Error()), "duplicate column") {
+			db.Close()
+			return nil, fmt.Errorf("failed to migrate messages table: %v", alterErr)
+		}
+	}
+	_, _ = db.Exec(`PRAGMA busy_timeout=5000`)
 
 	return &MessageStore{db: db}, nil
 }
@@ -101,27 +115,83 @@ func (store *MessageStore) Close() error {
 
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	_, err := store.db.Exec(
-		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
-		jid, name, lastMessageTime,
-	)
+	// An empty name must not erase a name we already learned for this chat.
+	_, err := store.db.Exec(`
+		INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
+		ON CONFLICT(jid) DO UPDATE SET
+			last_message_time = excluded.last_message_time,
+			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END
+	`, jid, name, lastMessageTime)
 	return err
 }
 
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, sendStatus string) error {
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
 	}
 
-	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-	)
+	var status any
+	if sendStatus != "" {
+		status = sendStatus
+	}
+
+	// Keep an existing send_status and media keys when a later write does not have them.
+	_, err := store.db.Exec(`
+		INSERT INTO messages
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, send_status)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id, chat_jid) DO UPDATE SET
+			sender = excluded.sender,
+			content = CASE WHEN excluded.content != '' THEN excluded.content ELSE messages.content END,
+			timestamp = excluded.timestamp,
+			is_from_me = excluded.is_from_me,
+			media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE messages.media_type END,
+			filename = CASE WHEN excluded.filename != '' THEN excluded.filename ELSE messages.filename END,
+			url = CASE WHEN excluded.url != '' THEN excluded.url ELSE messages.url END,
+			media_key = COALESCE(excluded.media_key, messages.media_key),
+			file_sha256 = COALESCE(excluded.file_sha256, messages.file_sha256),
+			file_enc_sha256 = COALESCE(excluded.file_enc_sha256, messages.file_enc_sha256),
+			file_length = CASE WHEN excluded.file_length != 0 THEN excluded.file_length ELSE messages.file_length END,
+			send_status = COALESCE(excluded.send_status, messages.send_status)
+	`, id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, status)
+	return err
+}
+
+// StoreOutgoing records a message this bridge sent. The chat row is created
+// or touched without deleting an existing display name.
+func (store *MessageStore) StoreOutgoing(id, chatJID, sender, content, mediaType, filename string, timestamp time.Time) error {
+	if id == "" {
+		return fmt.Errorf("missing message id")
+	}
+	if err := store.StoreChat(chatJID, "", timestamp); err != nil {
+		return err
+	}
+	return store.StoreMessage(id, chatJID, sender, content, timestamp, true, mediaType, filename, "", nil, nil, nil, 0, "sent")
+}
+
+// UpdateSendStatus moves a sent message forward (sent -> delivered -> read -> played).
+// It does not change incoming messages and does not downgrade a newer status.
+func (store *MessageStore) UpdateSendStatus(id, chatJID, status string) error {
+	if id == "" || status == "" {
+		return nil
+	}
+	_, err := store.db.Exec(`
+		UPDATE messages
+		SET send_status = ?
+		WHERE id = ? AND is_from_me = 1
+		  AND (? = '' OR chat_jid = ?)
+		  AND (
+			send_status IS NULL
+			OR send_status = ''
+			OR (send_status = 'sent' AND ? IN ('delivered', 'read', 'played'))
+			OR (send_status = 'delivered' AND ? IN ('read', 'played'))
+			OR (send_status = 'read' AND ? = 'played')
+			OR send_status = ?
+		  )
+	`, status, id, chatJID, chatJID, status, status, status, status)
 	return err
 }
 
@@ -192,8 +262,19 @@ func extractTextContent(msg *waProto.Message) string {
 
 // SendMessageResponse represents the response for the send message API
 type SendMessageResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Success    bool   `json:"success"`
+	Message    string `json:"message"`
+	ID         string `json:"id,omitempty"`
+	Timestamp  string `json:"timestamp,omitempty"`
+	SendStatus string `json:"send_status,omitempty"`
+}
+
+type sendOutcome struct {
+	Success bool
+	Detail  string
+	ID      string
+	SentAt  time.Time
+	Status  string
 }
 
 // SendMessageRequest represents the request body for the send message API
@@ -204,9 +285,9 @@ type SendMessageRequest struct {
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) sendOutcome {
 	if !client.IsConnected() {
-		return false, "Not connected to WhatsApp"
+		return sendOutcome{Detail: "Not connected to WhatsApp"}
 	}
 
 	// Create JID for recipient
@@ -220,7 +301,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Parse the JID string
 		recipientJID, err = types.ParseJID(recipient)
 		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
+			return sendOutcome{Detail: fmt.Sprintf("Error parsing JID: %v", err)}
 		}
 	} else {
 		// Create JID from phone number
@@ -237,7 +318,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
-			return false, fmt.Sprintf("Error reading media file: %v", err)
+			return sendOutcome{Detail: fmt.Sprintf("Error reading media file: %v", err)}
 		}
 
 		// Determine media type and mime type based on file extension
@@ -286,7 +367,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Upload media to WhatsApp servers
 		resp, err := client.Upload(context.Background(), mediaData, mediaType)
 		if err != nil {
-			return false, fmt.Sprintf("Error uploading media: %v", err)
+			return sendOutcome{Detail: fmt.Sprintf("Error uploading media: %v", err)}
 		}
 
 		fmt.Println("Media uploaded", resp)
@@ -316,7 +397,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 					seconds = analyzedSeconds
 					waveform = analyzedWaveform
 				} else {
-					return false, fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)
+					return sendOutcome{Detail: fmt.Sprintf("Failed to analyze Ogg Opus file: %v", err)}
 				}
 			} else {
 				fmt.Printf("Not an Ogg Opus file: %s\n", mimeType)
@@ -363,13 +444,37 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
-
+	sent, err := client.SendMessage(context.Background(), recipientJID, msg)
 	if err != nil {
-		return false, fmt.Sprintf("Error sending message: %v", err)
+		return sendOutcome{Detail: fmt.Sprintf("Error sending message: %v", err)}
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	sentAt := sent.Timestamp
+	if sentAt.IsZero() {
+		sentAt = time.Now().UTC()
+	}
+	messageID := string(sent.ID)
+	if messageID == "" {
+		messageID = fmt.Sprintf("local-%d", time.Now().UnixNano())
+	}
+	sender := ""
+	if client.Store != nil && client.Store.ID != nil {
+		sender = client.Store.ID.User
+	}
+	kind, filename := mediaKindFromPath(mediaPath)
+	detail := fmt.Sprintf("Message sent to %s", recipient)
+	if messageStore != nil {
+		if err := messageStore.StoreOutgoing(messageID, recipientJID.String(), sender, message, kind, filename, sentAt); err != nil {
+			detail = fmt.Sprintf("%s (local store failed: %v)", detail, err)
+		}
+	}
+	return sendOutcome{
+		Success: true,
+		Detail:  detail,
+		ID:      messageID,
+		SentAt:  sentAt.UTC(),
+		Status:  "sent",
+	}
 }
 
 // Extract media info from a message
@@ -410,7 +515,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 }
 
 // Handle regular incoming messages with media support
-func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger, hub *eventHub) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
@@ -450,11 +555,33 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileSHA256,
 		fileEncSHA256,
 		fileLength,
+		"",
 	)
 
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 	} else {
+		publishStoredMessage(hub, msg.Info.ID, chatJID, sender, content, mediaType, "", msg.Info.Timestamp, msg.Info.IsFromMe)
+		if mediaType == "audio" {
+			go func(id, chat string, fromMe bool) {
+				got := downloadMediaForClient(client, messageStore, id, chat)
+				if got.Err != nil || !got.OK {
+					logger.Warnf("Audio download failed for %s: %v", id, got.Err)
+					return
+				}
+				if hub != nil && got.MediaURL != "" {
+					hub.publish(map[string]any{
+						"type":       "media_ready",
+						"id":         id,
+						"chat_jid":   chat,
+						"media_url":  got.MediaURL,
+						"mime_type":  got.PlaybackMime,
+						"timestamp":  time.Now().UTC().Format(time.RFC3339),
+						"is_from_me": fromMe,
+					})
+				}
+			}(msg.Info.ID, chatJID, msg.Info.IsFromMe)
+		}
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
 		direction := "←"
@@ -479,10 +606,15 @@ type DownloadMediaRequest struct {
 
 // DownloadMediaResponse represents the response for the download media API
 type DownloadMediaResponse struct {
-	Success  bool   `json:"success"`
-	Message  string `json:"message"`
-	Filename string `json:"filename,omitempty"`
-	Path     string `json:"path,omitempty"`
+	Success      bool   `json:"success"`
+	Message      string `json:"message"`
+	Filename     string `json:"filename,omitempty"`
+	Path         string `json:"path,omitempty"`
+	MediaType    string `json:"media_type,omitempty"`
+	MimeType     string `json:"mime_type,omitempty"`
+	PlaybackPath string `json:"playback_path,omitempty"`
+	PlaybackMime string `json:"playback_mime,omitempty"`
+	MediaURL     string `json:"media_url,omitempty"`
 }
 
 // Store additional media info in the database
@@ -677,7 +809,20 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func mimeForMediaType(mediaType string) string {
+	switch mediaType {
+	case "audio":
+		return "audio/ogg"
+	case "image":
+		return "image/jpeg"
+	case "video":
+		return "video/mp4"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, hub *eventHub, port int) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -707,20 +852,26 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
-		fmt.Println("Message sent", success, message)
+		outcome := sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
+		fmt.Println("Message sent", outcome.Success, outcome.Detail)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
 		// Set appropriate status code
-		if !success {
+		if !outcome.Success {
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 
-		// Send response
+		sentAt := ""
+		if !outcome.SentAt.IsZero() {
+			sentAt = outcome.SentAt.UTC().Format(time.RFC3339)
+		}
 		json.NewEncoder(w).Encode(SendMessageResponse{
-			Success: success,
-			Message: message,
+			Success:    outcome.Success,
+			Message:    outcome.Detail,
+			ID:         outcome.ID,
+			Timestamp:  sentAt,
+			SendStatus: outcome.Status,
 		})
 	})
 
@@ -745,17 +896,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		// Download the media
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
+		// Download the media. Audio is also copied under store/media for playback.
+		got := downloadMediaForClient(client, messageStore, req.MessageID, req.ChatJID)
 
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
 		// Handle download result
-		if !success || err != nil {
+		if !got.OK || got.Err != nil {
 			errMsg := "Unknown error"
-			if err != nil {
-				errMsg = err.Error()
+			if got.Err != nil {
+				errMsg = got.Err.Error()
 			}
 
 			w.WriteHeader(http.StatusInternalServerError)
@@ -766,14 +917,26 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		// Send successful response
+		mimeType := got.PlaybackMime
+		if mimeType == "" {
+			mimeType = mimeForMediaType(got.MediaType)
+		}
 		json.NewEncoder(w).Encode(DownloadMediaResponse{
-			Success:  true,
-			Message:  fmt.Sprintf("Successfully downloaded %s media", mediaType),
-			Filename: filename,
-			Path:     path,
+			Success:      true,
+			Message:      fmt.Sprintf("Successfully downloaded %s media", got.MediaType),
+			Filename:     got.Filename,
+			Path:         got.Path,
+			MediaType:    got.MediaType,
+			MimeType:     mimeType,
+			PlaybackPath: got.PlaybackPath,
+			PlaybackMime: got.PlaybackMime,
+			MediaURL:     got.MediaURL,
 		})
 	})
+
+	if hub != nil {
+		http.HandleFunc("/api/events", hub.serveSSE)
+	}
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
@@ -838,16 +1001,31 @@ func main() {
 	}
 	defer messageStore.Close()
 
-	// Setup event handling for messages and history sync
+	hub, hubWarn := newEventHub(os.Getenv("WA_WEBHOOK_URL"))
+	if hubWarn != "" {
+		logger.Warnf("%s", hubWarn)
+	}
+
+	// Setup event handling for messages and history sync.
+	// History is stored but not pushed, so a reconnect does not replay the whole chat.
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
+			handleMessage(client, messageStore, v, logger, hub)
 
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.Receipt:
+			status := receiptStatus(string(v.Type))
+			chatJID := v.Chat.String()
+			for _, id := range v.MessageIDs {
+				if err := messageStore.UpdateSendStatus(string(id), chatJID, status); err != nil {
+					logger.Warnf("Failed to update send status: %v", err)
+				}
+			}
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -937,7 +1115,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, hub, 8080)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1157,6 +1335,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					fileSHA256,
 					fileEncSHA256,
 					fileLength,
+					"",
 				)
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
