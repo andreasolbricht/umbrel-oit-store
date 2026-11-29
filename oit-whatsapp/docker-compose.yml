@@ -17,7 +17,7 @@ services:
     environment:
       WA_PAIR_PHONE: ${WA_PAIR_PHONE:-}
       WA_WEBHOOK_URL: ${WA_WEBHOOK_URL:-}
-      OIT_SOURCE_COMMIT: PENDING
+      OIT_SOURCE_COMMIT: bcbbbe6dad11ebd2ffea46eb1a7cfa444f0f2080
       OIT_SOURCE_REPO: https://github.com/andreasolbricht/umbrel-oit-store
       CGO_ENABLED: "1"
       GOFLAGS: "-mod=mod"
@@ -96,7 +96,7 @@ services:
     environment:
       WHATSAPP_API_BASE_URL: http://oit-whatsapp_bridge_1:8080/api
       MESSAGES_DB_PATH: /app/store/messages.db
-      OIT_SOURCE_COMMIT: PENDING
+      OIT_SOURCE_COMMIT: bcbbbe6dad11ebd2ffea46eb1a7cfa444f0f2080
       OIT_SOURCE_REPO: https://github.com/andreasolbricht/umbrel-oit-store
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     volumes:
